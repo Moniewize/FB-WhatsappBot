@@ -77,7 +77,7 @@ REPEAT_LIMIT = 0.5           # a filler story sharing this much of its words wit
 # a bullet sign at the start of a line marks the small lines under a main headline
 BULLET = re.compile(r"^\s*(?:[•·●■▪◦]|o(?=[A-Z0-9\"“‘']))\s*")
 REPEAT_IGNORE = {"federal", "government", "nigeria", "nigerian", "nigerians"}
-MAX_SPORTS = 2               # at most this many sports headlines, always at the end of the message
+MAX_SPORTS = 2               # at most this many sports headlines, always last in the message
 # whole words only, so that ordinary words are not mistaken for sport
 SPORT_WORDS = re.compile(
     r"\b(football|footballer|footballers|soccer|super eagles|super falcons|d'tigers|npfl|nff|"
@@ -352,10 +352,16 @@ def is_sport(title):
     return bool(SPORT_WORDS.search(title))
 
 
+def sports_last(stories):
+    """Puts sports headlines at the end, keeping their order."""
+    return ([s for s in stories if not is_sport(s["title"])]
+            + [s for s in stories if is_sport(s["title"])])
+
+
 def relevance_order(stories, now):
-    """Ranks stories when nothing matched the cover.
-    Half the score is the story's position in Punch's own feed (its ordering of the news),
-    a fifth is freshness, and the rest is how many other stories cover the same topic."""
+    """Used only when nothing matched the cover.
+    Half the score is the story's position in Punch's own feed, a fifth is freshness,
+    and the rest is how many other stories cover the same topic."""
     ranks = [s["rank"] for s in stories if s.get("rank") is not None]
     feed_size = (max(ranks) + 1) if ranks else 1
     word_sets = [set(words_in(s["title"])) - REPEAT_IGNORE for s in stories]
@@ -377,14 +383,7 @@ def relevance_order(stories, now):
     return [story for _, story in scored]
 
 
-def sports_last(stories):
-    """Puts sports headlines at the end, keeping their order."""
-    return ([s for s in stories if not is_sport(s["title"])]
-            + [s for s in stories if is_sport(s["title"])])
-
-
 def pick_stories(feed):
-    """Returns (stories, auto, cover_missing). auto is True when nothing matched the cover."""
     now = datetime.now(NIGERIA)
     midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
     priority_end = midnight + timedelta(minutes=PRIORITY_MINUTES)
@@ -411,17 +410,17 @@ def pick_stories(feed):
         print("FAILSAFE: nothing matched the cover. Choosing the latest stories by relevance.")
 
     usable = [s for s in dated if not ROUNDUP.search(s["title"])]
-    if auto:
+    tier1 = sorted((s for s in usable if midnight <= s["published"] < priority_end),
+                   key=lambda s: s["published"])
+    tier2 = sorted((s for s in usable if priority_end <= s["published"] <= fill_end),
+                   key=lambda s: s["published"])
+    tier3 = sorted((s for s in usable if s["published"] > now - timedelta(hours=24)),
+                   key=lambda s: s["published"], reverse=True)
+
+    tiers = (matched, tier1, tier2, tier3)
+    if auto:  # only the failsafe uses the relevance ranking; a cover match works as before
         recent = [s for s in usable if s["published"] > now - timedelta(hours=24)]
-        tiers = [relevance_order(recent, now)]
-    else:
-        tier1 = sorted((s for s in usable if midnight <= s["published"] < priority_end),
-                       key=lambda s: s["published"])
-        tier2 = sorted((s for s in usable if priority_end <= s["published"] <= fill_end),
-                       key=lambda s: s["published"])
-        tier3 = sorted((s for s in usable if s["published"] > now - timedelta(hours=24)),
-                       key=lambda s: s["published"], reverse=True)
-        tiers = [matched, tier1, tier2, tier3]
+        tiers = (relevance_order(recent, now),)
 
     chosen, seen, repeated, sports = [], set(), 0, 0
     for tier in tiers:
@@ -431,17 +430,17 @@ def pick_stories(feed):
             if is_sport(story["title"]) and sports >= MAX_SPORTS:
                 continue  # no more than two sports headlines
             if tier is not matched and repeats(story["title"], [c["title"] for c in chosen]):
-                repeated += 1  # a story about a topic already in the list
+                repeated += 1  # a filler story about a topic already in the list
                 continue
             seen.add(story["link"])
             chosen.append(story)
             sports += is_sport(story["title"])
     if not chosen:
         raise ValueError("no recent stories were available")
-    chosen = sports_last(chosen)
-    print(f"Chosen: {len(chosen)} (from the cover: {len(matched)}, sports: {sports}, "
-          f"skipped as repeats: {repeated}).")
-    return chosen, auto, cover is None
+    chosen = sports_last(chosen)  # sports headlines go to the end
+    print(f"From the cover: {len(matched)}. Filled from the midnight window and newest: "
+          f"{len(chosen) - len(matched)}. Filler skipped as repeats: {repeated}.")
+    return chosen
 
 
 def shorten(link, state):
@@ -477,16 +476,11 @@ def tidy_links(stories):
     return links
 
 
-def build_message(stories, links, auto=False, cover_missing=False):
-    if auto:
-        opening = ("*Latest Stories*\n\n"
-                   "Here are the latest stories from The Punch this morning:\n")
-        if cover_missing:
-            opening += "\nToday's front page was not available when this was prepared.\n"
-    else:
-        opening = ("*Today's Biggest Headlines*\n\n"
-                   "Here are some of the news reports that you shouldn't miss this morning:\n")
-    lines = [opening]
+def build_message(stories, links):
+    lines = [
+        "*Today's Biggest Headlines*\n\n"
+        "Here are some of the news reports that you shouldn't miss this morning:\n"
+    ]
     for number, (story, link) in enumerate(zip(stories, links), 1):
         # characters that break bold text or links in chat apps are removed
         safe_title = re.sub(r"[*_`\[\]]", "", story["title"])
@@ -674,8 +668,8 @@ def main():
             feed_failed = True
             print(f"News feed failed: {safe(error)}. Trying the saved stories.")
             feed = []
-        stories, auto, cover_missing = pick_stories(merge_collected(feed))
-        message = build_message(stories, tidy_links(stories), auto, cover_missing)
+        stories = pick_stories(merge_collected(feed))
+        message = build_message(stories, tidy_links(stories))
     except Exception as error:
         print(f"NOT SENT: {safe(error)}")
         reason = ("The Punch news feed could not be reached, and no recent saved stories were available."
