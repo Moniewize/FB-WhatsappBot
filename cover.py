@@ -1,4 +1,4 @@
-import io
+ import io
 import os
 import subprocess
 import sys
@@ -45,6 +45,8 @@ USER_AGENT = (
 )
 COVER_ATTEMPTS = 6        # tries to get the cover ...
 COVER_WAIT_SECONDS = 120  # ... with this pause between tries (about 12 minutes in total)
+COVER_NOTICE_MARK = "Front page notice from the RAC-FUTO Editorial Team"  # also used to spot an earlier notice today
+COVER_PROBLEM = {"error": "", "source": None}  # why the cover failed, and today's image address once it is verified
 
 
 class GreenAmbiguous(Exception):
@@ -90,6 +92,7 @@ def to_jpeg(data):
 
 def fetch_cover():
     """Returns (jpeg_bytes, source_address_of_the_cover)."""
+    COVER_PROBLEM["source"] = None
     with sync_playwright() as playwright:
         browser = launch_browser(playwright)
         try:
@@ -130,6 +133,7 @@ def fetch_cover():
             today = datetime.now(NIGERIA).strftime("%d/%m/%Y")  # the label uses day/month/year
             if "/" in alt and today not in alt:
                 raise ValueError(f"page still shows an older cover (label {alt!r}, today is {today})")
+            COVER_PROBLEM["source"] = source  # the cover is today's, so its direct link can be offered
 
             data = None
             try:
@@ -157,6 +161,7 @@ def get_cover():
             return fetch_cover()
         except Exception as error:
             print(f"Cover not ready (attempt {attempt} of {COVER_ATTEMPTS}): {error}")
+            COVER_PROBLEM["error"] = str(error)
             if attempt < COVER_ATTEMPTS:
                 time.sleep(COVER_WAIT_SECONDS)
     return None
@@ -273,14 +278,23 @@ def send_cover_by_link(chat, source, caption):
         raise
 
 
-def send_cover_as_text(chat, caption):
-    """Step 3: plain text with the page address, so the team still gets something.
+def send_cover_as_text(chat, caption, source=None, why=()):
+    """Step 3: plain text with the problem, the direct image link and the page address,
+    so the team still gets something.
     The page address always shows today's cover, so it is more dependable than the image address."""
-    green_post("sendMessage", json={"chatId": chat, "message": f"{caption}\n{COVER_PAGE_LINK}"})
+    lines = [caption]
+    if why:
+        lines += ["", "\u26a0\ufe0f The picture could not be delivered to this chat.",
+                  "*Problem:* " + "; ".join(why)]
+    if source:
+        lines += ["", f"Direct link to the cover image:\n{source}"]
+    lines += ["", f"Download the cover from the website once it is published:\n{COVER_PAGE_LINK}"]
+    green_post("sendMessage", json={"chatId": chat, "message": "\n".join(lines)})
 
 
 def send_with_fallback(chat, image, source, caption):
     """Tries upload, then link, then text. Returns the method that worked, or raises if all three fail."""
+    why = []  # what went wrong for this chat, shown to the team if only the text step works
     if not UPLOAD_STATE["down"]:
         try:
             send_cover(chat, image, caption)
@@ -289,18 +303,22 @@ def send_with_fallback(chat, image, source, caption):
             # The media hosts are not answering. Skip the long upload waits for the other recipients.
             UPLOAD_STATE["down"] = True
             print(f"Upload failed for {chat} ({error}). Skipping uploads for the remaining recipients.")
+            why.append(f"the picture upload failed ({safe(error)})")
         except Exception as error:
             print(f"Upload failed for {chat}: {safe(error)}")
+            why.append(f"the picture upload failed ({safe(error)})")
     else:
         print(f"Upload skipped for {chat}: the media hosts failed earlier in this run.")
+        why.append("the picture upload service failed earlier in this run")
 
     try:
         send_cover_by_link(chat, source, caption)
         return "link"
     except Exception as error:
         print(f"Send by link failed for {chat}: {safe(error)}")
+        why.append(f"sending the picture by link failed ({safe(error)})")
 
-    send_cover_as_text(chat, caption)
+    send_cover_as_text(chat, caption, source, why)
     return "text"
 
 
@@ -371,6 +389,92 @@ def deliver_telegram(image):
     return 0, ["Telegram: not reachable"]
 
 
+def explain(error_text):
+    """The problem in plain words."""
+    text = (error_text or "").lower()
+    if "older cover" in text:
+        return "Today's front page has not been published on the website yet; it still shows an earlier edition."
+    if "too small" in text:
+        return "The cover picture that was downloaded was too small to use."
+    if text:
+        return "The front-page website did not show today's cover in time, or could not be reached."
+    return "The cover could not be retrieved."
+
+
+def cover_notice(reason, detail, source=None):
+    now = datetime.now(NIGERIA)
+    lines = [f"\u26a0\ufe0f *{COVER_NOTICE_MARK}*", "",
+             f"Today's Punch front page could not be sent ({now:%d %b %Y, %H:%M}).",
+             f"*Problem:* {reason}", f"*Detail:* {detail}", ""]
+    if source:
+        lines.append(f"Direct link to the cover image:\n{source}\n")
+    lines.append(f"Download the cover from the website once it is published:\n{COVER_PAGE_LINK}")
+    lines += ["", "The editor has been alerted and is working on it.", "",
+              "*Brought by:* RAC-FUTO Editorial Team"]
+    return "\n".join(lines)
+
+
+def telegram_text(text):
+    """Plain text to Telegram (no formatting, so a link cannot break it)."""
+    if not telegram_ready():
+        return
+    try:
+        response = requests.post(
+            f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage",
+            json={"chat_id": TELEGRAM_CHAT_ID, "text": text.replace("*", "")}, timeout=30)
+        print("Notice delivered to Telegram." if response.ok
+              else f"Telegram notice refused ({response.status_code}): {response.text[:200]}")
+    except Exception as error:
+        print(f"Telegram notice failed: {safe(error)}")
+
+
+def chats_noticed_today():
+    """WhatsApp chats that already got today's front page notice (from Green API's sent journal)."""
+    today = datetime.now(NIGERIA).date()
+    for host in API_HOSTS:
+        link = f"{host}/waInstance{ID_INSTANCE}/lastOutgoingMessages/{API_TOKEN}"
+        try:
+            response = requests.get(link, params={"minutes": 1440}, timeout=(10, 30))
+            if not response.ok:
+                continue
+            rows = response.json()
+        except (requests.RequestException, ValueError):
+            continue
+        done = set()
+        for row in rows:
+            if isinstance(row, dict) and COVER_NOTICE_MARK in (row.get("textMessage") or ""):
+                stamp = row.get("timestamp")
+                if stamp and datetime.fromtimestamp(stamp, NIGERIA).date() == today:
+                    done.add(row.get("chatId"))
+        return done
+    return set()
+
+
+def send_cover_notice():
+    """The cover never became available: tells everyone who receives it, at most once a day."""
+    reason = explain(COVER_PROBLEM["error"])
+    lines = (COVER_PROBLEM["error"] or "unknown").strip().splitlines()
+    detail = safe(lines[0][:200]) if lines else "unknown"
+    text = cover_notice(reason, detail, COVER_PROBLEM["source"])
+    skip_telegram = False
+    if whatsapp_ready():
+        chats = [chat_identifier(p) for p in PHONE_NUMBERS.split(",") if p.strip()]
+        already = chats_noticed_today()
+        todo = [c for c in chats if c not in already]
+        skip_telegram = bool(chats) and not todo
+        for chat in todo:
+            try:
+                green_post("sendMessage", json={"chatId": chat, "message": text})
+                print(f"Notice delivered via WhatsApp to {chat}")
+            except Exception as error:
+                print(f"Notice FAILED for WhatsApp {chat}: {safe(error)}")
+            time.sleep(3)
+        if not todo:
+            print("Everyone on WhatsApp already had today's notice.")
+    if not skip_telegram:
+        telegram_text(text)
+
+
 def main():
     if not (whatsapp_ready() or telegram_ready()):
         print("No delivery channel is configured (WhatsApp or Telegram secrets missing).")
@@ -379,6 +483,7 @@ def main():
     cover = get_cover()
     if cover is None:
         print("No cover sent: it never became available.")
+        send_cover_notice()
         sys.exit(1)
     image, source = cover
 
@@ -386,6 +491,11 @@ def main():
     for sent, issues in (deliver_whatsapp(image, source), deliver_telegram(image)):
         delivered += sent
         problems += issues
+
+    telegram_issues = [p for p in problems if p.startswith("Telegram")]
+    if telegram_issues:  # the picture failed on Telegram, so send the problem and the direct link as text
+        telegram_text(cover_notice("The picture could not be delivered to Telegram.",
+                                   safe(telegram_issues[0][:200]), source))
 
     if delivered == 0:
         print("NOT DELIVERED: no channel accepted the cover.")
